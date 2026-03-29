@@ -1,241 +1,311 @@
 package org.example;
+
+import org.example.AuthService;
+import org.example.RmiAuthClient;
+
 import java.io.*;
 import java.net.*;
+import java.rmi.RemoteException;
 import java.util.*;
 
-public class Pop3Server {
-    private static final int PORT = 1100; // Custom port to avoid conflicts
-    private List<File> emails;
-    private List<Boolean> deletionFlags = new ArrayList<>();
+public class Pop3Server extends Thread {
+    private int port;
+    private ServerMonitor monitor;
+    private ServerSocket serverSocket;
+    private volatile boolean isRunning = false;
+    private int clientCounter = 0;
 
-    public static void main(String[] args) {
-        try (ServerSocket serverSocket = new ServerSocket(PORT)) {
-            System.out.println("POP3 Server started on port " + PORT);
-            while (true) {
-                Socket clientSocket = serverSocket.accept();
-                System.out.println("Connection from " + clientSocket.getInetAddress());
-                new Pop3Session(clientSocket).start();
+    public Pop3Server(int port, ServerMonitor monitor) {
+        this.port    = port;
+        this.monitor = monitor;
+    }
+
+    public void stopServer() {
+        isRunning = false;
+        try {
+            if (serverSocket != null && !serverSocket.isClosed()) {
+                serverSocket.close();
             }
         } catch (IOException e) {
-            e.printStackTrace();
+            monitor.log("Erreur lors de l'arrêt: " + e.getMessage());
         }
     }
 
-
+    @Override
+    public void run() {
+        isRunning = true;
+        try {
+            serverSocket = new ServerSocket(port);
+            while (isRunning) {
+                Socket clientSocket = serverSocket.accept();
+                clientCounter++;
+                String clientId = "Client" + clientCounter;
+                monitor.log("Événement : Nouvelle connexion - " + clientId
+                        + " (" + clientSocket.getInetAddress() + ")");
+                monitor.clientConnected();
+                new Pop3Session(clientSocket, monitor, clientId).start();
+            }
+        } catch (IOException e) {
+            if (isRunning) {
+                monitor.log("Erreur Serveur: " + e.getMessage());
+            }
+        }
+    }
 }
 
 class Pop3Session extends Thread {
     private Socket socket;
     private BufferedReader in;
     private PrintWriter out;
+    private ServerMonitor monitor;
+    private String clientId;
+
     private String username;
     private File userDir;
     private List<File> emails;
     private boolean authenticated;
-    private List<Boolean> deletionFlags; // Déclaration correcte
+    private List<Boolean> deletionFlags;
 
-
-    public Pop3Session(Socket socket) {
-        this.socket = socket;
+    public Pop3Session(Socket socket, ServerMonitor monitor, String clientId) {
+        this.socket        = socket;
+        this.monitor       = monitor;
+        this.clientId      = clientId;
         this.authenticated = false;
+    }
+
+    private void sendResponse(String response) {
+        out.println(response);
+        monitor.log("Serveur -> " + response);
     }
 
     @Override
     public void run() {
         try {
-            in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+            in  = new BufferedReader(new InputStreamReader(socket.getInputStream()));
             out = new PrintWriter(socket.getOutputStream(), true);
 
-            out.println("+OK POP3 server ready");
+            sendResponse("+OK POP3 server ready");
 
             String line;
             while ((line = in.readLine()) != null) {
-                System.out.println("Received: " + line);
-                String[] parts = line.split(" ", 2);
-                String command = parts[0].toUpperCase();
-                String argument = parts.length > 1 ? parts[1] : "";
+                monitor.log(clientId + " -> " + line);
 
-                switch (command.toUpperCase()) {
-                    case "USER":
-                        handleUser(argument);
-                        break;
-                    case "PASS":
-                        handlePass(argument);
-                        break;
-                    case "STAT":
-                        handleStat();
-                        break;
-                    case "LIST":
-                        handleList();
-                        break;
-                    case "RETR":
-                        handleRetr(argument);
-                        break;
-                    case "DELE":
-                        handleDele(argument);
-                        break;
-                    case "RSET":
-                        handleRset();
-                        break;
-                    case "QUIT":
-                        handleQuit();
-                        return; // Terminer la session
-                    default:
-                        out.println("-ERR Unknown command");
-                        break;
+                String[] parts    = line.split(" ", 2);
+                String   command  = parts[0].toUpperCase();
+                String   argument = parts.length > 1 ? parts[1] : "";
+
+                switch (command) {
+                    case "USER": handleUser(argument); break;
+                    case "PASS": handlePass(argument); break;
+                    case "STAT": handleStat();         break;
+                    case "LIST": handleList();         break;
+                    case "RETR": handleRetr(argument); break;
+                    case "DELE": handleDele(argument); break;
+                    case "RSET": handleRset();         break;
+                    case "QUIT": handleQuit(); return;
+                    default: sendResponse("-ERR Unknown command"); break;
                 }
-
             }
-            // Si la boucle se termine, cela signifie que la connexion a été interrompue sans QUIT.
+
             if (authenticated) {
-                System.err.println("La connexion a été interrompue sans recevoir QUIT. Les suppressions marquées ne seront pas appliquées.");
+                monitor.log("Système : " + clientId
+                        + " déconnecté brusquement. Annulation des suppressions.");
             }
         } catch (IOException e) {
-            System.err.println("Erreur lors de la lecture de la connexion : " + e.getMessage());
+            monitor.log("Événement : Erreur de connexion avec "
+                    + clientId + " - " + e.getMessage());
         } finally {
             try { socket.close(); } catch (IOException e) { /* Ignore */ }
+            monitor.clientDisconnected();
+            monitor.log("Événement : Déconnexion de " + clientId);
         }
     }
+
+    // ============================================================
+    //  USER — original
+    // ============================================================
 
     private void handleUser(String arg) {
         File dir = new File("mailserver/" + arg);
         if (dir.exists() && dir.isDirectory()) {
             username = arg;
-            userDir = dir;
-            out.println("+OK User accepted");
+            userDir  = dir;
+            sendResponse("+OK User accepted");
         } else {
-            out.println("-ERR User not found");
+            sendResponse("-ERR User not found");
         }
     }
 
+    // ============================================================
+    //  PASS — accepte token OU mot de passe via RMI
+    // ============================================================
+
     private void handlePass(String arg) {
         if (username == null) {
-            out.println("-ERR USER required first");
+            sendResponse("-ERR USER required first");
             return;
         }
-        // Pour simplifier, on suppose que "userDir" est le dossier de l'utilisateur déjà défini
-        authenticated = true;
-        // Chargez les fichiers du répertoire dans une ArrayList mutable
+        try {
+            AuthService auth = RmiAuthClient.getService();
+            if (auth == null) {
+                sendResponse("-ERR Auth service unavailable");
+                return;
+            }
+
+            // Essai 1 : arg est un token
+            String tokenUser = auth.checkToken(arg);
+            if (tokenUser != null && tokenUser.equals(username)) {
+                monitor.log("Système : " + clientId
+                        + " authentifié via token pour " + username);
+                authenticated = true;
+            }
+            // Essai 2 : arg est un mot de passe
+            else if (auth.authenticate(username, arg)) {
+                monitor.log("Système : " + clientId
+                        + " authentifié via password pour " + username);
+                authenticated = true;
+            }
+            else {
+                sendResponse("-ERR Authentication failed");
+                return;
+            }
+        } catch (RemoteException e) {
+            monitor.log("Erreur RMI: " + e.getMessage());
+            sendResponse("-ERR Service temporarily unavailable");
+            return;
+        }
+
         File[] files = userDir.listFiles();
         if (files == null) {
             emails = new ArrayList<>();
         } else {
             emails = new ArrayList<>(Arrays.asList(files));
         }
-        // Initialisez les flags de suppression : aucun email n'est marqué (false)
         deletionFlags = new ArrayList<>();
         for (int i = 0; i < emails.size(); i++) {
             deletionFlags.add(false);
         }
-        out.println("+OK Password accepted");
+        sendResponse("+OK Password accepted");
     }
 
-
+    // ============================================================
+    //  STAT — original
+    // ============================================================
 
     private void handleStat() {
         if (!authenticated) {
-            out.println("-ERR Authentication required");
+            sendResponse("-ERR Authentication required");
             return;
         }
         long size = emails.stream().mapToLong(File::length).sum();
-        out.println("+OK " + emails.size() + " " + size);
+        sendResponse("+OK " + emails.size() + " " + size);
     }
+
+    // ============================================================
+    //  LIST — original
+    // ============================================================
 
     private void handleList() {
         if (!authenticated) {
-            out.println("-ERR Authentication required");
+            sendResponse("-ERR Authentication required");
             return;
         }
-        out.println("+OK " + emails.size() + " messages");
+        sendResponse("+OK " + emails.size() + " messages");
         for (int i = 0; i < emails.size(); i++) {
-            out.println((i + 1) + " " + emails.get(i).length());
+            sendResponse((i + 1) + " " + emails.get(i).length());
         }
-        out.println(".");
+        sendResponse(".");
     }
+
+    // ============================================================
+    //  RETR — original
+    // ============================================================
 
     private void handleRetr(String arg) {
         if (!authenticated) {
-            out.println("-ERR Authentication required");
+            sendResponse("-ERR Authentication required");
             return;
         }
         try {
             int index = Integer.parseInt(arg) - 1;
             if (index < 0 || index >= emails.size()) {
-                out.println("-ERR No such message");
+                sendResponse("-ERR No such message");
                 return;
             }
             File emailFile = emails.get(index);
-            out.println("+OK " + emailFile.length() + " octets");
+            sendResponse("+OK " + emailFile.length() + " octets");
+
             BufferedReader reader = new BufferedReader(new FileReader(emailFile));
             String line;
             while ((line = reader.readLine()) != null) {
-                out.println(line);
+                sendResponse(line);
             }
-            out.println(".");
+            sendResponse(".");
             reader.close();
         } catch (Exception e) {
-            out.println("-ERR Invalid message number");
+            sendResponse("-ERR Invalid message number");
         }
     }
 
+    // ============================================================
+    //  DELE — original
+    // ============================================================
+
     private void handleDele(String arg) {
         if (!authenticated) {
-            out.println("-ERR Authentication required");
+            sendResponse("-ERR Authentication required");
             return;
         }
         try {
             arg = arg.trim();
-            int index = Integer.parseInt(arg) - 1; // Les messages sont numérotés à partir de 1
+            int index = Integer.parseInt(arg) - 1;
             if (index < 0 || index >= emails.size()) {
-                out.println("-ERR No such message");
+                sendResponse("-ERR No such message");
                 return;
             }
-            // Vérifier si le message est déjà marqué pour suppression
             if (deletionFlags.get(index)) {
-                out.println("-ERR Message already marked for deletion");
+                sendResponse("-ERR Message already marked for deletion");
                 return;
             }
-            // Marquer le message pour suppression (ne pas le supprimer tout de suite)
             deletionFlags.set(index, true);
-            out.println("+OK Message marked for deletion");
-        } catch (NumberFormatException nfe) {
-            out.println("-ERR Invalid message number");
+            sendResponse("+OK Message marked for deletion");
         } catch (Exception e) {
-            out.println("-ERR Invalid message number");
+            sendResponse("-ERR Invalid message number");
         }
     }
+
+    // ============================================================
+    //  RSET — original
+    // ============================================================
+
     private void handleRset() {
         if (!authenticated) {
-            out.println("-ERR Authentication required");
+            sendResponse("-ERR Authentication required");
             return;
         }
-        // Remise à zéro de tous les flags de suppression
         for (int i = 0; i < deletionFlags.size(); i++) {
             deletionFlags.set(i, false);
         }
-        out.println("+OK Deletion marks reset");
+        sendResponse("+OK Deletion marks reset");
     }
 
-
-
+    // ============================================================
+    //  QUIT — original
+    // ============================================================
 
     private void handleQuit() {
-        // Pour chaque email marqué pour suppression, supprimez le fichier
         for (int i = deletionFlags.size() - 1; i >= 0; i--) {
             if (deletionFlags.get(i)) {
                 File emailFile = emails.get(i);
                 if (emailFile.delete()) {
-                    System.out.println("Deleted email: " + emailFile.getAbsolutePath());
-                    // Optionnel : vous pouvez retirer l'email de la liste
+                    monitor.log("Système : Email supprimé -> " + emailFile.getName());
                     emails.remove(i);
                     deletionFlags.remove(i);
                 } else {
-                    System.err.println("Failed to delete email: " + emailFile.getAbsolutePath());
+                    monitor.log("Système : Échec suppression -> " + emailFile.getName());
                 }
             }
         }
-        out.println("+OK POP3 server signing off");
+        sendResponse("+OK POP3 server signing off");
     }
-
 }
-
