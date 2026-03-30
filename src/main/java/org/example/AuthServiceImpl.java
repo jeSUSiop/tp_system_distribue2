@@ -5,144 +5,136 @@ import java.rmi.server.UnicastRemoteObject;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.Base64;
+import java.rmi.RemoteException;
+import java.rmi.server.UnicastRemoteObject;
+import java.security.MessageDigest;
+import java.sql.*;
+import java.util.*;
 
 public class AuthServiceImpl extends UnicastRemoteObject implements AuthService {
 
-    private static final String USERS_FILE = "users.properties";
-    private final Properties users = new Properties();
-
-    // Token → Username (tokens actifs en mémoire)
     private final Map<String, String> activeTokens = new HashMap<>();
 
     public AuthServiceImpl() throws RemoteException {
         super();
-        loadUsers();
+        System.out.println("[AuthServer] Connecté à la base de données MySQL.");
     }
-
-    // ============================================================
-    //  Login : vérifie credentials → génère token
-    // ============================================================
 
     @Override
-    public synchronized String login(String username, String password)
-            throws RemoteException {
-        String stored = users.getProperty(username);
-        if (stored == null || !stored.equals(hash(password))) {
-            return null; // credentials invalides
+    public synchronized String login(String username, String password) throws RemoteException {
+        if (authenticate(username, password)) {
+            String token = UUID.randomUUID().toString();
+            activeTokens.put(token, username);
+            System.out.println("[AuthServer] Token généré pour " + username + " : " + token);
+            return token;
         }
-        // Générer un token unique
-        String token = UUID.randomUUID().toString();
-        activeTokens.put(token, username);
-        System.out.println("[AuthServer] Token généré pour " + username + " : " + token);
-        return token;
+        return null;
     }
-
-    // ============================================================
-    //  Check Token : vérifie token → retourne username
-    // ============================================================
 
     @Override
     public synchronized String checkToken(String token) throws RemoteException {
-        String username = activeTokens.get(token);
-        if (username != null) {
-            System.out.println("[AuthServer] Token valide pour : " + username);
-        } else {
-            System.out.println("[AuthServer] Token invalide : " + token);
-        }
-        return username; // null si token invalide
+        return activeTokens.get(token);
     }
-
-    // ============================================================
-    //  Logout : invalide le token
-    // ============================================================
 
     @Override
     public synchronized void logout(String token) throws RemoteException {
-        String username = activeTokens.remove(token);
-        if (username != null) {
-            System.out.println("[AuthServer] Token invalidé pour : " + username);
+        activeTokens.remove(token);
+    }
+
+    @Override
+    public synchronized boolean authenticate(String username, String password) throws RemoteException {
+        String query = "{CALL authenticateuser(?, ?)}";
+        try (Connection conn = DatabaseConfig.getConnection();
+             CallableStatement stmt = conn.prepareCall(query)) {
+
+            stmt.setString(1, username);
+            stmt.setString(2, hash(password));
+            ResultSet rs = stmt.executeQuery();
+            return rs.next(); // Returns true if a match is found
+
+        } catch (SQLException e) {
+            System.err.println("[AuthServer] Erreur DB (authenticate): " + e.getMessage());
+            return false;
         }
     }
 
-    // ============================================================
-    //  Authenticate simple (sans token)
-    // ============================================================
-
     @Override
-    public synchronized boolean authenticate(String username, String password)
-            throws RemoteException {
-        String stored = users.getProperty(username);
-        if (stored == null) return false;
-        return stored.equals(hash(password));
-    }
+    public synchronized boolean createUser(String username, String password) throws RemoteException {
+        if (userExists(username)) return false;
 
-    // ============================================================
-    //  Gestion des comptes
-    // ============================================================
+        String query = "INSERT INTO users (username, password_hash) VALUES (?, ?)";
+        try (Connection conn = DatabaseConfig.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(query)) {
 
-    @Override
-    public synchronized boolean createUser(String username, String password)
-            throws RemoteException {
-        if (users.containsKey(username)) return false;
-        users.setProperty(username, hash(password));
-        new File("mailserver/" + username).mkdirs();
-        saveUsers();
-        System.out.println("[AuthServer] Utilisateur créé : " + username);
-        return true;
+            stmt.setString(1, username);
+            stmt.setString(2, hash(password));
+            stmt.executeUpdate();
+            System.out.println("[AuthServer] Utilisateur créé : " + username);
+            return true;
+
+        } catch (SQLException e) {
+            System.err.println("[AuthServer] Erreur DB (createUser): " + e.getMessage());
+            return false;
+        }
     }
 
     @Override
-    public synchronized boolean updateUser(String username, String newPassword)
-            throws RemoteException {
-        if (!users.containsKey(username)) return false;
-        users.setProperty(username, hash(newPassword));
-        saveUsers();
-        return true;
+    public synchronized boolean updateUser(String username, String newPassword) throws RemoteException {
+        String query = "{CALL updatepassword(?, ?)}";
+        try (Connection conn = DatabaseConfig.getConnection();
+             CallableStatement stmt = conn.prepareCall(query)) {
+
+            stmt.setString(1, username);
+            stmt.setString(2, hash(newPassword));
+            int rows = stmt.executeUpdate();
+            return rows > 0;
+
+        } catch (SQLException e) {
+            System.err.println("[AuthServer] Erreur DB (updateUser): " + e.getMessage());
+            return false;
+        }
     }
 
     @Override
     public synchronized boolean deleteUser(String username) throws RemoteException {
-        if (!users.containsKey(username)) return false;
-        users.remove(username);
-        // Invalider tous les tokens de cet utilisateur
-        activeTokens.entrySet().removeIf(e -> e.getValue().equals(username));
-        saveUsers();
-        System.out.println("[AuthServer] Utilisateur supprimé : " + username);
-        return true;
+        String query = "DELETE FROM users WHERE username = ?";
+        try (Connection conn = DatabaseConfig.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(query)) {
+
+            stmt.setString(1, username);
+            int rows = stmt.executeUpdate();
+            if (rows > 0) {
+                activeTokens.entrySet().removeIf(e -> e.getValue().equals(username));
+                System.out.println("[AuthServer] Utilisateur supprimé : " + username);
+                return true;
+            }
+            return false;
+        } catch (SQLException e) {
+            System.err.println("[AuthServer] Erreur DB (deleteUser): " + e.getMessage());
+            return false;
+        }
     }
 
     @Override
     public synchronized boolean userExists(String username) throws RemoteException {
-        return users.containsKey(username);
-    }
+        String query = "SELECT id FROM users WHERE username = ?";
+        try (Connection conn = DatabaseConfig.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(query)) {
 
-    // ============================================================
-    //  Persistance
-    // ============================================================
+            stmt.setString(1, username);
+            ResultSet rs = stmt.executeQuery();
+            return rs.next();
 
-    private void loadUsers() {
-        File f = new File(USERS_FILE);
-        if (!f.exists()) return;
-        try (FileInputStream fis = new FileInputStream(f)) {
-            users.load(fis);
-            System.out.println("[AuthServer] " + users.size() + " utilisateur(s) chargé(s).");
-        } catch (IOException e) {
-            System.err.println("[AuthServer] Erreur lecture: " + e.getMessage());
-        }
-    }
-
-    private void saveUsers() {
-        try (FileOutputStream fos = new FileOutputStream(USERS_FILE)) {
-            users.store(fos, "Auth Server — Comptes utilisateurs");
-        } catch (IOException e) {
-            System.err.println("[AuthServer] Erreur écriture: " + e.getMessage());
+        } catch (SQLException e) {
+            System.err.println("[AuthServer] Erreur DB (userExists): " + e.getMessage());
+            return false;
         }
     }
 
     private String hash(String password) {
         try {
-            MessageDigest md     = MessageDigest.getInstance("SHA-256");
-            byte[]        digest = md.digest(password.getBytes("UTF-8"));
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(password.getBytes("UTF-8"));
             return Base64.getEncoder().encodeToString(digest);
         } catch (Exception e) {
             return password;
