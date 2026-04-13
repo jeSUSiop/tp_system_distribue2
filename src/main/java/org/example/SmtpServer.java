@@ -1,12 +1,11 @@
 package org.example;
 
-import org.example.AuthService;
-import org.example.RmiAuthClient;
-
 import java.io.*;
 import java.net.*;
 import java.rmi.RemoteException;
-import java.text.SimpleDateFormat;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 
 public class SmtpServer extends Thread {
@@ -63,7 +62,6 @@ class SmtpSession extends Thread {
     private ServerMonitor monitor;
     private String clientId;
 
-    // automate original — inchangé
     private enum SmtpState {
         CONNECTED, HELO_RECEIVED, MAIL_FROM_SET, RCPT_TO_SET, DATA_RECEIVING
     }
@@ -134,22 +132,12 @@ class SmtpSession extends Thread {
         }
     }
 
-    // ============================================================
-    //  HELO / EHLO — inchangé
-    // ============================================================
-
     private void handleHelo(String arg) {
         state = SmtpState.HELO_RECEIVED;
         sender = "";
         recipients.clear();
         sendResponse("250 Hello " + arg);
     }
-
-    // ============================================================
-    //  MAIL FROM — ajout vérification RMI expéditeur (section 4.2)
-    //  "Avant l'envoi d'un email, le serveur SMTP vérifie que
-    //   l'expéditeur est un utilisateur valide"
-    // ============================================================
 
     private void handleMailFrom(String arg) {
         if (!arg.toUpperCase().matches("^FROM:\\s*<[^>]+>$")) {
@@ -165,7 +153,6 @@ class SmtpSession extends Thread {
             return;
         }
 
-        // Vérification RMI : l'expéditeur doit être un utilisateur valide
         String username = email.split("@")[0];
         try {
             AuthService auth = RmiAuthClient.getService();
@@ -184,10 +171,6 @@ class SmtpSession extends Thread {
         sendResponse("250 OK");
     }
 
-    // ============================================================
-    //  RCPT TO — vérification RMI destinataire — inchangé
-    // ============================================================
-
     private void handleRcptTo(String arg) {
         if (state != SmtpState.MAIL_FROM_SET && state != SmtpState.RCPT_TO_SET) {
             sendResponse("503 Bad sequence of commands");
@@ -204,7 +187,6 @@ class SmtpSession extends Thread {
             return;
         }
 
-        // Vérification RMI que le destinataire existe
         String username = email.split("@")[0];
         try {
             AuthService auth = RmiAuthClient.getService();
@@ -218,17 +200,10 @@ class SmtpSession extends Thread {
             return;
         }
 
-        File userDir = new File("mailserver/" + username);
-        userDir.mkdirs();
-
         recipients.add(email);
         state = SmtpState.RCPT_TO_SET;
         sendResponse("250 OK");
     }
-
-    // ============================================================
-    //  DATA — inchangé
-    // ============================================================
 
     private void handleData() {
         if (state != SmtpState.RCPT_TO_SET || recipients.isEmpty()) {
@@ -239,47 +214,43 @@ class SmtpSession extends Thread {
         sendResponse("354 Start mail input; end with <CRLF>.<CRLF>");
     }
 
-    // ============================================================
-    //  QUIT — inchangé
-    // ============================================================
-
     private void handleQuit() {
         sendResponse("221 smtp.example.com Service closing transmission channel");
     }
 
     // ============================================================
-    //  Stockage email — inchangé
+    // INTEGRATION BASE DE DONNÉES MYSQL
     // ============================================================
-
     private void storeEmail(String data) {
-        String timestamp = new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date());
-
-        for (String recipient : recipients) {
-            String username = recipient.split("@")[0];
-            File   userDir  = new File("mailserver/" + username);
-            if (!userDir.exists()) userDir.mkdirs();
-            File emailFile = new File(userDir, timestamp + ".txt");
-
-            try (PrintWriter writer = new PrintWriter(new FileWriter(emailFile))) {
-                writer.println("From: " + sender);
-                writer.println("To: " + String.join(", ", recipients));
-                writer.println("Date: " + new SimpleDateFormat(
-                        "EEE, dd MMM yyyy HH:mm:ss Z").format(new Date()));
-                writer.println("Subject: Test Email");
-                writer.println();
-                writer.print(data);
-                monitor.log("Système : Email stocké pour "
-                        + recipient + " dans " + emailFile.getName());
-            } catch (IOException e) {
-                monitor.log("Erreur système : Impossible d'enregistrer l'email ("
-                        + e.getMessage() + ")");
+        // Extraction basique du sujet pour la BD
+        String subject = "Sans sujet";
+        for (String line : data.split("\r\n")) {
+            if (line.toUpperCase().startsWith("SUBJECT:")) {
+                subject = line.substring(8).trim();
+                break;
             }
         }
-    }
 
-    // ============================================================
-    //  Utilitaires — inchangés
-    // ============================================================
+        String query = "{CALL storeemail(?, ?, ?, ?)}";
+        try (Connection conn = DatabaseConfig.getConnection();
+             CallableStatement stmt = conn.prepareCall(query)) {
+
+            for (String recipient : recipients) {
+                // On extrait juste le nom d'utilisateur si nécessaire
+                String username = recipient.contains("@") ? recipient.split("@")[0] : recipient;
+
+                stmt.setString(1, sender);
+                stmt.setString(2, username);
+                stmt.setString(3, subject);
+                stmt.setString(4, data);
+                stmt.executeUpdate();
+
+                monitor.log("Système : Email stocké en base de données pour " + recipient);
+            }
+        } catch (SQLException e) {
+            monitor.log("Erreur DB (storeEmail) : Impossible d'enregistrer l'email (" + e.getMessage() + ")");
+        }
+    }
 
     private String extractToken(String line) {
         String[] parts = line.split(" ");
@@ -301,4 +272,3 @@ class SmtpSession extends Thread {
         return null;
     }
 }
-

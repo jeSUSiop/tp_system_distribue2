@@ -1,11 +1,12 @@
 package org.example;
 
-import org.example.AuthService;
-import org.example.RmiAuthClient;
-
 import java.io.*;
 import java.net.*;
 import java.rmi.RemoteException;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.*;
 
 public class Pop3Server extends Thread {
@@ -40,15 +41,12 @@ public class Pop3Server extends Thread {
                 Socket clientSocket = serverSocket.accept();
                 clientCounter++;
                 String clientId = "Client" + clientCounter;
-                monitor.log("Événement : Nouvelle connexion - " + clientId
-                        + " (" + clientSocket.getInetAddress() + ")");
+                monitor.log("Événement : Nouvelle connexion - " + clientId + " (" + clientSocket.getInetAddress() + ")");
                 monitor.clientConnected();
                 new Pop3Session(clientSocket, monitor, clientId).start();
             }
         } catch (IOException e) {
-            if (isRunning) {
-                monitor.log("Erreur Serveur: " + e.getMessage());
-            }
+            if (isRunning) monitor.log("Erreur Serveur: " + e.getMessage());
         }
     }
 }
@@ -61,10 +59,8 @@ class Pop3Session extends Thread {
     private String clientId;
 
     private String username;
-    private File userDir;
-    private List<File> emails;
     private boolean authenticated;
-    private List<Boolean> deletionFlags;
+    private List<DbEmail> emails;
 
     public Pop3Session(Socket socket, ServerMonitor monitor, String clientId) {
         this.socket        = socket;
@@ -108,12 +104,10 @@ class Pop3Session extends Thread {
             }
 
             if (authenticated) {
-                monitor.log("Système : " + clientId
-                        + " déconnecté brusquement. Annulation des suppressions.");
+                monitor.log("Système : " + clientId + " déconnecté brusquement.");
             }
         } catch (IOException e) {
-            monitor.log("Événement : Erreur de connexion avec "
-                    + clientId + " - " + e.getMessage());
+            monitor.log("Événement : Erreur de connexion avec " + clientId + " - " + e.getMessage());
         } finally {
             try { socket.close(); } catch (IOException e) { /* Ignore */ }
             monitor.clientDisconnected();
@@ -121,24 +115,21 @@ class Pop3Session extends Thread {
         }
     }
 
-    // ============================================================
-    //  USER — original
-    // ============================================================
-
     private void handleUser(String arg) {
-        File dir = new File("mailserver/" + arg);
-        if (dir.exists() && dir.isDirectory()) {
-            username = arg;
-            userDir  = dir;
-            sendResponse("+OK User accepted");
-        } else {
-            sendResponse("-ERR User not found");
+        try {
+            AuthService auth = RmiAuthClient.getService();
+            // On vérifie immédiatement via RMI/MySQL si l'utilisateur existe vraiment
+            if (auth != null && auth.userExists(arg)) {
+                username = arg;
+                sendResponse("+OK User accepted");
+            } else {
+                sendResponse("-ERR User not found in database");
+            }
+        } catch (Exception e) {
+            monitor.log("Erreur RMI: " + e.getMessage());
+            sendResponse("-ERR Auth service temporarily unavailable");
         }
     }
-
-    // ============================================================
-    //  PASS — accepte token OU mot de passe via RMI
-    // ============================================================
 
     private void handlePass(String arg) {
         if (username == null) {
@@ -152,21 +143,13 @@ class Pop3Session extends Thread {
                 return;
             }
 
-            // Essai 1 : arg est un token
+            // ARCHITECTURE STRICTE : Vérification exclusive du Token
             String tokenUser = auth.checkToken(arg);
             if (tokenUser != null && tokenUser.equals(username)) {
-                monitor.log("Système : " + clientId
-                        + " authentifié via token pour " + username);
                 authenticated = true;
-            }
-            // Essai 2 : arg est un mot de passe
-            else if (auth.authenticate(username, arg)) {
-                monitor.log("Système : " + clientId
-                        + " authentifié via password pour " + username);
-                authenticated = true;
-            }
-            else {
-                sendResponse("-ERR Authentication failed");
+                monitor.log("Système : " + clientId + " authentifié via Token pour " + username);
+            } else {
+                sendResponse("-ERR Invalid token. Password login disabled.");
                 return;
             }
         } catch (RemoteException e) {
@@ -175,137 +158,87 @@ class Pop3Session extends Thread {
             return;
         }
 
-        File[] files = userDir.listFiles();
-        if (files == null) {
-            emails = new ArrayList<>();
-        } else {
-            emails = new ArrayList<>(Arrays.asList(files));
+        // Chargement MySQL
+        emails = new ArrayList<>();
+        String query = "{CALL fetchemails(?)}";
+        try (Connection conn = DatabaseConfig.getConnection();
+             CallableStatement stmt = conn.prepareCall(query)) {
+            stmt.setString(1, username);
+            ResultSet rs = stmt.executeQuery();
+            while (rs.next()) {
+                emails.add(new DbEmail(rs.getInt("id"), rs.getString("content")));
+            }
+            sendResponse("+OK Token accepted. " + emails.size() + " messages ready.");
+        } catch (SQLException e) {
+            monitor.log("Erreur DB: " + e.getMessage());
+            sendResponse("-ERR Database error");
         }
-        deletionFlags = new ArrayList<>();
-        for (int i = 0; i < emails.size(); i++) {
-            deletionFlags.add(false);
-        }
-        sendResponse("+OK Password accepted");
     }
 
-    // ============================================================
-    //  STAT — original
-    // ============================================================
-
+    // ... (Le reste des méthodes handleStat, handleList, handleRetr, handleDele, handleRset, handleQuit sont identiques à l'étape précédente) ...
     private void handleStat() {
-        if (!authenticated) {
-            sendResponse("-ERR Authentication required");
-            return;
-        }
-        long size = emails.stream().mapToLong(File::length).sum();
-        sendResponse("+OK " + emails.size() + " " + size);
+        if (!authenticated) { sendResponse("-ERR Authentication required"); return; }
+        long size = emails.stream().filter(e -> !e.markedForDeletion).mapToLong(e -> e.size).sum();
+        long count = emails.stream().filter(e -> !e.markedForDeletion).count();
+        sendResponse("+OK " + count + " " + size);
     }
-
-    // ============================================================
-    //  LIST — original
-    // ============================================================
 
     private void handleList() {
-        if (!authenticated) {
-            sendResponse("-ERR Authentication required");
-            return;
-        }
-        sendResponse("+OK " + emails.size() + " messages");
+        if (!authenticated) { sendResponse("-ERR Authentication required"); return; }
+        sendResponse("+OK messages:");
         for (int i = 0; i < emails.size(); i++) {
-            sendResponse((i + 1) + " " + emails.get(i).length());
+            if (!emails.get(i).markedForDeletion) {
+                sendResponse((i + 1) + " " + emails.get(i).size);
+            }
         }
         sendResponse(".");
     }
 
-    // ============================================================
-    //  RETR — original
-    // ============================================================
-
     private void handleRetr(String arg) {
-        if (!authenticated) {
-            sendResponse("-ERR Authentication required");
-            return;
-        }
+        if (!authenticated) { sendResponse("-ERR Authentication required"); return; }
         try {
             int index = Integer.parseInt(arg) - 1;
-            if (index < 0 || index >= emails.size()) {
-                sendResponse("-ERR No such message");
-                return;
-            }
-            File emailFile = emails.get(index);
-            sendResponse("+OK " + emailFile.length() + " octets");
-
-            BufferedReader reader = new BufferedReader(new FileReader(emailFile));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sendResponse(line);
-            }
+            DbEmail email = emails.get(index);
+            if (email.markedForDeletion) { sendResponse("-ERR Message deleted"); return; }
+            sendResponse("+OK " + email.size + " octets");
+            for (String line : email.content.split("\r\n|\n")) sendResponse(line);
             sendResponse(".");
-            reader.close();
-        } catch (Exception e) {
-            sendResponse("-ERR Invalid message number");
-        }
+        } catch (Exception e) { sendResponse("-ERR Invalid message number"); }
     }
-
-    // ============================================================
-    //  DELE — original
-    // ============================================================
 
     private void handleDele(String arg) {
-        if (!authenticated) {
-            sendResponse("-ERR Authentication required");
-            return;
-        }
+        if (!authenticated) { sendResponse("-ERR Authentication required"); return; }
         try {
-            arg = arg.trim();
-            int index = Integer.parseInt(arg) - 1;
-            if (index < 0 || index >= emails.size()) {
-                sendResponse("-ERR No such message");
-                return;
-            }
-            if (deletionFlags.get(index)) {
-                sendResponse("-ERR Message already marked for deletion");
-                return;
-            }
-            deletionFlags.set(index, true);
+            int index = Integer.parseInt(arg.trim()) - 1;
+            emails.get(index).markedForDeletion = true;
             sendResponse("+OK Message marked for deletion");
-        } catch (Exception e) {
-            sendResponse("-ERR Invalid message number");
-        }
+        } catch (Exception e) { sendResponse("-ERR Invalid message number"); }
     }
 
-    // ============================================================
-    //  RSET — original
-    // ============================================================
-
     private void handleRset() {
-        if (!authenticated) {
-            sendResponse("-ERR Authentication required");
-            return;
-        }
-        for (int i = 0; i < deletionFlags.size(); i++) {
-            deletionFlags.set(i, false);
-        }
+        if (!authenticated) { sendResponse("-ERR Authentication required"); return; }
+        for (DbEmail e : emails) e.markedForDeletion = false;
         sendResponse("+OK Deletion marks reset");
     }
 
-    // ============================================================
-    //  QUIT — original
-    // ============================================================
-
     private void handleQuit() {
-        for (int i = deletionFlags.size() - 1; i >= 0; i--) {
-            if (deletionFlags.get(i)) {
-                File emailFile = emails.get(i);
-                if (emailFile.delete()) {
-                    monitor.log("Système : Email supprimé -> " + emailFile.getName());
-                    emails.remove(i);
-                    deletionFlags.remove(i);
-                } else {
-                    monitor.log("Système : Échec suppression -> " + emailFile.getName());
+        if (authenticated) {
+            String query = "{CALL deleteemail(?)}";
+            try (Connection conn = DatabaseConfig.getConnection();
+                 CallableStatement stmt = conn.prepareCall(query)) {
+                for (DbEmail email : emails) {
+                    if (email.markedForDeletion) {
+                        stmt.setInt(1, email.id);
+                        stmt.executeUpdate();
+                    }
                 }
-            }
+            } catch (SQLException e) { monitor.log("Erreur DB: " + e.getMessage()); }
         }
         sendResponse("+OK POP3 server signing off");
     }
+}
+
+class DbEmail {
+    int id; String content; long size; boolean markedForDeletion = false;
+    public DbEmail(int id, String content) { this.id = id; this.content = content; this.size = content.length(); }
 }
